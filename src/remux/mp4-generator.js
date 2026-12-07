@@ -780,15 +780,38 @@ class MP4 {
             (trackId) & 0xFF
         ]));
         // Track Fragment Decode Time
-        const tfdt = MP4.box(MP4.types.tfdt, new Uint8Array([
-            0x00, 0x00, 0x00, 0x00,  // version(0) & flags
-            (baseMediaDecodeTime >>> 24) & 0xFF,  // baseMediaDecodeTime: int32
-            (baseMediaDecodeTime >>> 16) & 0xFF,
-            (baseMediaDecodeTime >>>  8) & 0xFF,
-            (baseMediaDecodeTime) & 0xFF
-        ]));
+        // tfdt version 0 carries baseMediaDecodeTime as a 32-bit integer and
+        // truncates values >= 2^32. A 90 kHz PTS/DTS counter that crosses its
+        // 2^33 wraparound yields values such as 8590024592 (= 2^33 + 90000),
+        // whose low 32 bits are just 90000; emit the version 1 (64-bit) box in
+        // that case so the fragment header reads back the full decode time.
+        const use64BitTfdt = baseMediaDecodeTime >= 0x100000000;
+        const tfdtData = new Uint8Array(use64BitTfdt ? 12 : 8);
+        tfdtData[0] = use64BitTfdt ? 0x01 : 0x00;  // version (flags stay zero)
+        if (use64BitTfdt) {
+            const high = Math.floor(baseMediaDecodeTime / 0x100000000);
+            const low = baseMediaDecodeTime >>> 0;
+            tfdtData[4] = (high >>> 24) & 0xFF;   // baseMediaDecodeTime: uint64
+            tfdtData[5] = (high >>> 16) & 0xFF;
+            tfdtData[6] = (high >>>  8) & 0xFF;
+            tfdtData[7] = (high) & 0xFF;
+            tfdtData[8] = (low >>> 24) & 0xFF;
+            tfdtData[9] = (low >>> 16) & 0xFF;
+            tfdtData[10] = (low >>>  8) & 0xFF;
+            tfdtData[11] = (low) & 0xFF;
+        } else {
+            tfdtData[4] = (baseMediaDecodeTime >>> 24) & 0xFF;  // baseMediaDecodeTime: uint32
+            tfdtData[5] = (baseMediaDecodeTime >>> 16) & 0xFF;
+            tfdtData[6] = (baseMediaDecodeTime >>>  8) & 0xFF;
+            tfdtData[7] = (baseMediaDecodeTime) & 0xFF;
+        }
+        const tfdt = MP4.box(MP4.types.tfdt, tfdtData);
         const sdtp = MP4.sdtp(track);
-        const trun = MP4.trun(track, sdtp.byteLength + 16 + 16 + 8 + 16 + 8 + 8);
+        // trun data_offset is relative to the start of the moof box. Its base must
+        // account for the actual tfdt size: the version 1 box is 4 bytes longer
+        // than the version 0 box, so the old hardcoded constant pointed 4 bytes
+        // too early at sample data for wrapped timestamps.
+        const trun = MP4.trun(track, 56 + tfdt.byteLength + sdtp.byteLength);
 
         return MP4.box(MP4.types.traf, tfhd, tfdt, trun, sdtp);
     }

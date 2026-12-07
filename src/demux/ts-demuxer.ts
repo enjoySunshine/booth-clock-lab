@@ -157,6 +157,13 @@ class TSDemuxer extends BaseDemuxer {
     private last_pcr_base_: number = NaN;
     private timestamp_offset_: number = 0;
 
+    // Last resolved 90 kHz PTS/DTS for the PCR-free sequential wrap tracking.
+    // A TS filler whose adaptation fields carry no PCR still feeds consecutive
+    // frames through getTimestamp on this same demuxer; when the 33-bit PTS/DTS
+    // counter wraps at 2^33 the raw value jumps back to a small number and must
+    // be continued onto the previous frame's timeline.
+    private last_timestamp_: number | undefined = undefined;
+
     private audio_last_sample_pts_: number | undefined = undefined;
     private aac_last_incomplete_data_: Uint8Array | null = null;
     private mp3_last_incomplete_data_: Uint8Array | null = null;
@@ -2251,6 +2258,20 @@ class TSDemuxer extends BaseDemuxer {
         if (timestamp + 0x100000000 < this.last_pcr_base_) {
             timestamp += 0x200000000; // pts/dts wraparound
         }
+        // Streams without a program clock never populate last_pcr_base_, so the
+        // PCR-anchored check above cannot detect the wrap. Frames are fed in order
+        // to the same demuxer: if the raw 33-bit value falls more than half a
+        // circle (2^32 ticks) behind the previous resolved timestamp, the 90 kHz
+        // counter has wrapped at 2^33 (one circle = 8589934592 ticks). Add one
+        // full circle so the later frame continues after the earlier one instead
+        // of restarting near zero. The 2^32 hysteresis keeps the PTS/DTS pair of
+        // a single PES (normally a few frames apart) from being mistaken for a wrap.
+        if (Number.isNaN(this.last_pcr_base_)
+                && this.last_timestamp_ !== undefined
+                && timestamp + 0x100000000 < this.last_timestamp_) {
+            timestamp += 0x200000000; // pts/dts wraparound without PCR
+        }
+        this.last_timestamp_ = timestamp;
         return timestamp;
     }
 
